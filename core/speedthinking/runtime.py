@@ -17,6 +17,8 @@ from speedthinking.adapters.http import RecordingTransport, ReplayTransport
 from speedthinking.adapters.rand import Rand, RealRand, RecordingRand
 from speedthinking.config import STConfig, STMode
 from speedthinking.controller import IncidentController
+from speedthinking.matching import scope_var
+from speedthinking.adapters.replay import ReplayAuth, ReplayCache, ReplayClock, ReplayDb, ReplayRand
 from speedthinking.sinks import MemorySink, RecordSink
 
 
@@ -208,15 +210,25 @@ class _RuntimeState:
 _state = _RuntimeState()
 
 
+_replay_clock = ReplayClock()
+_replay_rand = ReplayRand()
+_replay_db = ReplayDb()
+_replay_auth = ReplayAuth()
+_replay_cache = ReplayCache()
+
+
 class _DepsProxy:
     """Proxy resolving boundary adapters according to active ST_MODE."""
 
     @property
     def http(self) -> httpx.AsyncClient:
-        return _state.get_http_client()
+        scope = scope_var.get()
+        return scope.http if scope else _state.get_http_client()
 
     @property
     def clock(self) -> Clock:
+        if scope_var.get() is not None:
+            return _replay_clock
         mode = _state.config.mode
         if mode == "replay":
             return _FailClosedReplayAdapter("clock")  # type: ignore[return-value]
@@ -226,6 +238,8 @@ class _DepsProxy:
 
     @property
     def rand(self) -> Rand:
+        if scope_var.get() is not None:
+            return _replay_rand
         mode = _state.config.mode
         if mode == "replay":
             return _FailClosedReplayAdapter("rand")  # type: ignore[return-value]
@@ -235,6 +249,8 @@ class _DepsProxy:
 
     @property
     def auth(self) -> Auth:
+        if scope_var.get() is not None:
+            return _replay_auth
         mode = _state.config.mode
         if mode == "replay":
             return _FailClosedReplayAdapter("auth")  # type: ignore[return-value]
@@ -244,6 +260,8 @@ class _DepsProxy:
 
     @property
     def db(self) -> Db:
+        if scope_var.get() is not None:
+            return _replay_db
         mode = _state.config.mode
         if mode == "replay":
             return _FailClosedReplayAdapter("db")  # type: ignore[return-value]
@@ -255,6 +273,8 @@ class _DepsProxy:
 
     @property
     def cache(self) -> Cache:
+        if scope_var.get() is not None:
+            return _replay_cache
         mode = _state.config.mode
         if mode == "replay":
             return _FailClosedReplayAdapter("cache")  # type: ignore[return-value]
@@ -277,6 +297,8 @@ def configure(
     sink: RecordSink | None = None,
 ) -> None:
     """Configure Speedthinking runtime mode, limits, and adapters."""
+    if scope := scope_var.get():
+        scope.cursor.fail("runtime reconfiguration during replay")
     _state.configure(
         mode=mode,
         config=config,
@@ -290,17 +312,21 @@ def configure(
 
 def startup() -> None:
     """Initialize runtime-owned resources at app startup."""
+    if scope := scope_var.get():
+        scope.cursor.fail("runtime startup during replay")
     _state.startup()
 
 
 async def aclose() -> None:
     """Close runtime-owned resources at app shutdown."""
+    if scope := scope_var.get():
+        scope.cursor.fail("host runtime shutdown during replay")
     await _state.aclose()
 
 
 def get_mode() -> STMode:
     """Return the active Speedthinking mode."""
-    return _state.get_mode()
+    return "replay" if scope_var.get() is not None else _state.get_mode()
 
 
 def get_config() -> STConfig:

@@ -127,8 +127,8 @@ async def test_failure_precedence_and_non_duplication() -> None:
         configure(mode="off")
 
 
-async def test_replay_with_missing_adapter_fails_closed(tmp_path: Path) -> None:
-    """Section 1.1 & 3: Replay mode fails closed on unimplemented replay adapters without calling real deps."""
+async def test_db_replay_and_missing_context_fail_closed(tmp_path: Path) -> None:
+    """Replay a recorded query and reject unscoped replay calls."""
     db_file = _setup_test_db(tmp_path)
     sink = MemorySink()
     configure(config=STConfig(mode="record", public_paths=("/boom",)), db_path=db_file, sink=sink)
@@ -153,8 +153,8 @@ async def test_replay_with_missing_adapter_fails_closed(tmp_path: Path) -> None:
         assert fail is not None
 
         report = await Replayer(app).replay(rec, fail)
-        assert report.verdict == "Diverged"
-        assert any("not implemented for replay" in d.reason for d in report.divergences)
+        assert report.verdict == "Matched"
+        assert report.consumed_events == 1 and report.unconsumed_events == 0
 
         # Direct call to recording adapter in replay mode must also fail closed.
         configure(mode="replay", db_path=db_file)

@@ -2,36 +2,14 @@
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 import httpx
 import orjson
 
-from speedthinking.events import Event, compute_fp
+from speedthinking.matching import boundary
 from speedthinking.recorder import record_async
 from speedthinking.redact import HTTP_OUT_REQ_KEEP_FIELDS, HTTP_OUT_RESP_KEEP_FIELDS, redact_data, strip_url
-
-
-class ReplayCursorProtocol(Protocol):
-    """Protocol for a single-request replay boundary cursor."""
-
-    req_id: str
-
-    def consume(self, kind: str, op: str, fp: str) -> Event: ...
-
-
-_replay_cursor_var: ContextVar[ReplayCursorProtocol | None] = ContextVar("st_replay_cursor", default=None)
-
-
-def set_replay_cursor(cursor: ReplayCursorProtocol | None) -> Any:
-    """Bind a replay cursor for the current async context."""
-    return _replay_cursor_var.set(cursor)
-
-
-def reset_replay_cursor(token: Any) -> None:
-    """Restore the previous replay cursor contextvar."""
-    _replay_cursor_var.reset(token)
 
 
 def _decode_json_or_unsupported(raw: bytes) -> tuple[Any, bool]:
@@ -102,36 +80,7 @@ class ReplayTransport(httpx.AsyncBaseTransport):
     """httpx AsyncBaseTransport that serves recorded outbound HTTP responses without IO."""
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        cursor = _replay_cursor_var.get()
-        if cursor is None:
-            raise RuntimeError("ReplayTransport invoked without an active ReplayCursor")
-
         args, _ = _build_http_args(request, replay=True)
-        fp = compute_fp("http_out", request.method, args)
-        event = cursor.consume("http_out", request.method, fp)
-
-        if event.error is not None:
-            exc_type_name = str(event.error.get("type", "httpx.RequestError"))
-            if "ReadTimeout" in exc_type_name:
-                raise httpx.ReadTimeout("replayed timeout", request=request)
-            raise httpx.RequestError(f"replayed error: {exc_type_name}", request=request)
-
-        res = event.result or {}
-        status_code = int(res.get("status_code", 200))
-        body = res.get("body")
-        if body is None:
-            content = b""
-            headers = {}
-        elif isinstance(body, (dict, list)):
-            content = orjson.dumps(body)
-            headers = {"content-type": "application/json"}
-        else:
-            content = str(body).encode("utf-8")
-            headers = {"content-type": "text/plain"}
-
-        return httpx.Response(
-            status_code=status_code,
-            content=content,
-            headers=headers,
-            request=request,
-        )
+        res = boundary("http_out", request.method, args, request=request)
+        return httpx.Response(res["status_code"], content=orjson.dumps(res["body"]),
+                              headers={"content-type": "application/json"}, request=request)

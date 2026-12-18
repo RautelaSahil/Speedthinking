@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import marshal
 import os
 import traceback
 from typing import Any, Literal
@@ -111,6 +112,19 @@ def compute_signature(exc: BaseException) -> tuple[str, list[dict[str, Any]]]:
         }
         for frame in tb_frames
     ]
+
+    # Compare bytecode locations only for identical compiled functions. No
+    # source text, locals, or absolute paths are persisted with this evidence.
+    tb = exc.__traceback__
+    for frame in frames:
+        if tb is None:
+            break
+        code = tb.tb_frame.f_code
+        frame["app"] = not _is_external_or_sdk_frame(code.co_filename)
+        if frame["app"]:
+            frame["code_sha256"] = hashlib.sha256(marshal.dumps(code.replace(co_filename=""), 2)).hexdigest()
+            frame["offset"] = tb.tb_lasti
+        tb = tb.tb_next
 
     chosen = None
     for frame in tb_frames:

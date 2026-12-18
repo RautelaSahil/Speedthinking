@@ -6,6 +6,7 @@ import time
 from typing import Any, Awaitable, Callable, TypeVar
 
 from speedthinking.context import RequestSession, get_session, is_in_recorder, recorder_guard
+from speedthinking.matching import scope_var
 from speedthinking.events import Event, EventKind, canonical_json, compute_fp
 
 T = TypeVar("T")
@@ -113,6 +114,8 @@ def record_sync(
     on_recorder_error: Callable[[], None] | None = None,
 ) -> T:
     """Execute a synchronous dependency and record its boundary event safely."""
+    if scope := scope_var.get():
+        scope.cursor.fail("recording adapter used during replay")
     if mode == "replay":
         raise ReplayIsolationError(f"Recording adapter ({kind}.{op}) cannot execute in replay mode")
 
@@ -212,6 +215,8 @@ async def record_async(
     on_recorder_error: Callable[[], None] | None = None,
 ) -> T:
     """Execute an async dependency and record its boundary event safely."""
+    if scope := scope_var.get():
+        scope.cursor.fail("recording adapter used during replay")
     if mode == "replay":
         raise ReplayIsolationError(f"Recording adapter ({kind}.{op}) cannot execute in replay mode")
 

@@ -21,7 +21,8 @@ class Entry:
         for item in [failure, *record.associated_failures]:
             if item:
                 size += 192 + len(item.exc_type) + sum(
-                    48 + len(f["file"]) + len(f["func"]) for f in item.frames
+                    60 + len(f["file"]) + len(f["func"]) + (96 if "code_sha256" in f else 0)
+                    for f in item.frames
                 )
         start = record.started_mono if record.started_mono is not None else now
         return cls(record, failure, now, start, max(512, size))
