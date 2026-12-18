@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -13,6 +14,7 @@ import pytest
 from speedthinking import STMiddleware, aclose, configure, deps, report_exception
 from speedthinking import redact
 from speedthinking.config import STConfig
+from speedthinking.controller import IncidentController
 from speedthinking.context import RequestSession, enter_session, exit_session
 from speedthinking.replay import Replayer
 from speedthinking.sinks import MemorySink
@@ -100,7 +102,23 @@ async def test_canaries_at_stage_and_sink(sink, tmp_path, monkeypatch, caplog):
     assert record.events[5].result["claims"] == {}
     assert record.events[2].incomplete and "params" not in record.events[2].args
     assert record.events[0].args["body"]["user_id"] == record.events[1].result["rows"][0]["id"]
-    output = "\n".join(staged + [record.model_dump_json(), failure.model_dump_json(), caplog.text])
+    folder = tmp_path / "spool"
+    controller = IncidentController(STConfig(spool_dir=str(folder), app_version="test", post_window_s=0))
+    try:
+        controller.emit(record, failure)
+        snapshot, = controller.ring.snapshot(controller.clock())
+        ring_json = snapshot.record.model_dump_json()
+    finally:
+        await controller.aclose()
+    archive, = folder.glob("*.tar.gz")
+    with tarfile.open(archive) as tar:
+        members = {m.name.split("/")[-1]: tar.extractfile(m).read().decode() for m in tar}
+    assert len(members["events.jsonl"].splitlines()) == len(staged)
+    report = json.loads(members["capture-report.json"])
+    assert not report["repro_inputs_complete"] and report["essential_redaction"]
+    assert report["redactions"] == record.redactions
+    output = "\n".join(staged + [ring_json, *members.values(), record.model_dump_json(),
+                                 failure.model_dump_json(), caplog.text])
     for secret in (EMAIL, TOKEN, PASSWORD, CARD, str(UID), redact._PSEUDO_KEY.decode()):
         assert secret not in output and quote(secret, safe="") not in output
 

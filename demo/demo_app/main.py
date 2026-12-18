@@ -12,7 +12,6 @@ from pydantic import BaseModel
 from demo_app.checkout import checkout_order, require_auth
 from demo_app.seed import seed_database
 from speedthinking import STMiddleware, aclose, configure, deps, startup
-from speedthinking.events import FailureInfo, RequestRecord
 from speedthinking.runtime import _state, issue_demo_token
 from speedthinking.sinks import MemorySink
 
@@ -21,7 +20,6 @@ DEFAULT_DB_PATH = os.getenv("ST_DEMO_DB", "shop.db")
 DEFAULT_JWT_SECRET = os.getenv("ST_JWT_SECRET", "festival-demo-secret-key-32-bytes")
 
 demo_sink = MemorySink(max_records=128, max_bytes=16 * 1024 * 1024)
-recorded_incidents: list[tuple[RequestRecord, FailureInfo | None]] = []
 
 
 class LoginRequest(BaseModel):
@@ -175,12 +173,7 @@ def init_demo_runtime(
     configure(
         db_path=db_path,
         jwt_secret=jwt_secret,
-        sink=demo_sink,
     )
 
 
-def _on_record(record: RequestRecord, failure: FailureInfo | None) -> None:
-    recorded_incidents.append((record, failure))
-
-
-app = STMiddleware(fastapi_app, sink=demo_sink, on_record=_on_record)
+app = STMiddleware(fastapi_app)

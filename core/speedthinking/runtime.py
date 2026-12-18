@@ -16,6 +16,7 @@ from speedthinking.adapters.db import Db, RecordingDb, SqliteDb
 from speedthinking.adapters.http import RecordingTransport, ReplayTransport
 from speedthinking.adapters.rand import Rand, RealRand, RecordingRand
 from speedthinking.config import STConfig, STMode
+from speedthinking.controller import IncidentController
 from speedthinking.sinks import MemorySink, RecordSink
 
 
@@ -41,6 +42,8 @@ class _FailClosedReplayAdapter:
 class _RuntimeState:
     def __init__(self) -> None:
         self.config: STConfig = STConfig.from_env()
+        self.controller: IncidentController | None = None
+        self.explicit_sink = False
         self.sink: RecordSink = MemorySink(
             max_records=self.config.memory_sink_records,
             max_bytes=self.config.memory_sink_bytes,
@@ -123,6 +126,8 @@ class _RuntimeState:
         else:
             new_cfg = STConfig.from_env()
 
+        if isinstance(self.sink, IncidentController):
+            self.sink.stop()
         self.config = new_cfg
         self._http_transport_override = http_transport
         self._retire_http_client()
@@ -130,11 +135,15 @@ class _RuntimeState:
 
         if sink is not None:
             self.sink = sink
+            self.explicit_sink = True
         elif not isinstance(self.sink, MemorySink):
             self.sink = MemorySink(
                 max_records=new_cfg.memory_sink_records,
                 max_bytes=new_cfg.memory_sink_bytes,
             )
+            self.explicit_sink = False
+        elif mode != "record":
+            self.explicit_sink = False
 
         if jwt_secret is not None:
             self._real_auth = JwtAuth(secret=jwt_secret, clock=self._real_clock)
@@ -156,11 +165,22 @@ class _RuntimeState:
 
     def startup(self) -> None:
         """Initialize runtime-owned shared HTTP client."""
+        if self.config.mode == "record" and not self.explicit_sink and self.config.sink == "local":
+            if self.controller is None or (self.controller.closed and self.controller.idle.is_set()):
+                try:
+                    self.controller = IncidentController(self.config)
+                    self.sink = self.controller
+                except Exception:
+                    self.inc_recorder_error()
+            elif self.controller.closed:
+                self.inc_recorder_error()
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = self._build_http_client()
 
     async def aclose(self) -> None:
         """Close runtime-owned shared HTTP clients cleanly."""
+        if self.controller is not None:
+            await self.controller.aclose()
         if self._close_tasks:
             tasks = list(self._close_tasks)
             self._close_tasks.clear()
@@ -295,7 +315,9 @@ def get_sink() -> RecordSink:
 
 def get_runtime_stats() -> dict[str, int]:
     """Return recorder error and dropped inflight counters."""
+    controller = _state.controller
     return {
+        **(dict(controller.stats, retention_high_water=controller.budget.peak) if controller else {}),
         "recorder_errors": _state.recorder_errors,
         "dropped_inflight_requests": _state.dropped_inflight_requests,
     }

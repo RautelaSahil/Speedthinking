@@ -3,9 +3,59 @@
 from __future__ import annotations
 
 from collections import deque
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
 from typing import Protocol
 
 from speedthinking.events import FailureInfo, RequestRecord
+from .assembler import assemble, SpoolFull
+
+
+class LocalSink:
+    """One exclusive writer per local spool, invoked only on the worker."""
+    def __init__(self, config):
+        self.cfg = config
+        self.directory = Path(config.spool_dir).absolute()
+        self.version = config.app_version
+        self.initialized = False
+
+    def write(self, job):
+        folder = self.directory
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.initialized:
+            for stale in folder.glob(".speedthinking-*.tmp"):
+                stale.unlink(missing_ok=True)
+            self.initialized = True
+        if not self.version:
+            try:
+                self.version = subprocess.check_output(
+                    ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL,
+                    text=True, timeout=1).strip()
+            except (OSError, subprocess.SubprocessError):
+                self.version = "unknown"
+        available = self.cfg.spool_bytes - sum(p.stat().st_size for p in folder.glob("ST-*.tar.gz"))
+        if available <= 0:
+            raise SpoolFull
+        for _ in range(5):
+            name = "ST-" + secrets.token_hex(4)
+            tmp = tempfile.NamedTemporaryFile(dir=folder, prefix=".speedthinking-", suffix=".tmp", delete=False)
+            try:
+                with tmp:
+                    size = assemble(tmp, job, self.cfg, name, self.version, available)
+                try:
+                    # Windows rename refuses an existing destination. POSIX
+                    # rename overwrites it, so use an exclusive link there.
+                    publish = os.rename if os.name == "nt" else os.link
+                    publish(tmp.name, folder / (name + ".tar.gz"))
+                except FileExistsError:
+                    continue
+                return size
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        raise FileExistsError("Incident ID retries exhausted")
 
 
 class RecordSink(Protocol):

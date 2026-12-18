@@ -63,6 +63,7 @@ class RequestRecord(BaseModel):
     phase: Phase = "incident"
     started_ns: int
     ended_ns: int
+    started_mono: float | None = Field(default=None, exclude=True)
     events: list[Event] = Field(default_factory=list)
     had_auth: bool = False
     status_code: int | None = None

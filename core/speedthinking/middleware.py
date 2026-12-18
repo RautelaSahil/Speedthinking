@@ -38,6 +38,7 @@ from speedthinking.runtime import (
     get_sink,
 )
 from speedthinking.sinks import RecordSink
+from speedthinking.controller import IncidentController
 
 ASGIApp = Callable[
     [dict[str, Any], Callable[[], Awaitable[dict[str, Any]]], Callable[[dict[str, Any]], Awaitable[None]]],
@@ -160,12 +161,28 @@ class STMiddleware:
             return
 
         cfg = get_config()
+        sink = self._sink if self._sink is not None else get_sink()
+        controller = sink if isinstance(sink, IncidentController) else None
+
+        def notify_admission(accepted: bool, entering: bool) -> None:
+            if controller:
+                try:
+                    controller.admission(accepted, entering)
+                except Exception:
+                    self._mark_error()
+
         if not self._try_acquire_inflight(cfg.max_inflight_recorded):
             _inc_dropped_inflight()
-            with _db_request_scope():
-                await self.app(scope, receive, send)
+            notify_admission(False, True)
+            try:
+                with _db_request_scope():
+                    await self.app(scope, receive, send)
+            finally:
+                notify_admission(False, False)
             return
 
+        started_mono = time.monotonic()
+        notify_admission(True, True)
         req_id = f"r-{next(self._req_counter):03d}"
         session = RequestSession(
             req_id,
@@ -437,6 +454,8 @@ class STMiddleware:
             raise
         finally:
             ended_ns = time.time_ns()
+            notify_admission(True, False)
+            emitted = False
             try:
                 req_body_chunks.clear()
                 resp_body_chunks.clear()
@@ -482,6 +501,7 @@ class STMiddleware:
                         phase="incident",
                         started_ns=started_ns,
                         ended_ns=ended_ns,
+                        started_mono=started_mono,
                         events=list(session.events),
                         had_auth=had_auth,
                         status_code=final_status,
@@ -496,12 +516,17 @@ class STMiddleware:
                         approx_bytes=session.staging_bytes + 256,
                         associated_failures=associated_failures,
                     )
-                    sink = self._sink or get_sink()
                     sink.emit(record, primary_failure)
+                    emitted = True
                     if self._on_record is not None:
                         self._on_record(record, primary_failure)
             except Exception:
                 self._mark_error(session)
+                if controller and not emitted:
+                    try:
+                        controller.lost()
+                    except Exception:
+                        self._mark_error(session)
             finally:
                 exit_session(session_token)
                 self._release_inflight()
