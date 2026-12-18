@@ -1,0 +1,1 @@
+"""Speedthinking boundary adapters."""
