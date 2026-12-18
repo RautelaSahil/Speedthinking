@@ -1,4 +1,4 @@
-"""Per-request context variables and recursion guard for Speedthinking."""
+"""Request recording session lifecycle, context variables, and recursion guard."""
 
 from __future__ import annotations
 
@@ -7,50 +7,100 @@ from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Iterator
 
 if TYPE_CHECKING:
-    from speedthinking.events import Event
+    from speedthinking.events import Event, FailureInfo
 
-_req_id_var: ContextVar[str | None] = ContextVar("st_req_id", default=None)
-_staging_var: ContextVar[list[Event] | None] = ContextVar("st_staging", default=None)
-_kind_ords_var: ContextVar[dict[str, int] | None] = ContextVar("st_kind_ords", default=None)
+
+class RequestSession:
+    """Mutable per-request recording state bound for one request lifecycle."""
+
+    def __init__(
+        self,
+        req_id: str,
+        *,
+        max_staging_bytes: int = 256 * 1024,
+        max_event_bytes: int = 16 * 1024,
+    ) -> None:
+        self.req_id = req_id
+        self.max_staging_bytes = max_staging_bytes
+        self.max_event_bytes = max_event_bytes
+        self.events: list[Event] = []
+        self.staging_bytes: int = 0
+        self.budget_exhausted: bool = False
+        self.dropped_events: int = 0
+        self.truncated_events: int = 0
+        self.incomplete: bool = False
+        self.degraded: bool = False
+        self.terminal_failure: FailureInfo | None = None
+        self.reported_failures: list[FailureInfo] = []
+        self.http5xx_failure: FailureInfo | None = None
+        self.cancelled: bool = False
+        self._seq: int = 0
+        self._kind_ords: dict[str, int] = {}
+        self._reported_exc_ids: set[int] = set()
+
+    def next_seq(self) -> int:
+        """Allocate the next strictly monotonic sequence number for this request."""
+        val = self._seq
+        self._seq += 1
+        return val
+
+    def next_ord(self, kind: str) -> int:
+        """Allocate the next per-kind ordinal for this request."""
+        val = self._kind_ords.get(kind, 0)
+        self._kind_ords[kind] = val + 1
+        return val
+
+    def try_stage(self, event: Event, approx_bytes: int) -> bool:
+        """Append event if within staging byte budget; otherwise mark exhausted."""
+        if self.budget_exhausted or (self.staging_bytes + approx_bytes) > self.max_staging_bytes:
+            self.budget_exhausted = True
+            self.dropped_events += 1
+            self.incomplete = True
+            return False
+        self.events.append(event)
+        self.staging_bytes += approx_bytes
+        return True
+
+    def record_reported_failure(self, failure: FailureInfo, exc: BaseException) -> bool:
+        """Record an explicitly reported exception unless already reported on this session."""
+        exc_id = id(exc)
+        if exc_id in self._reported_exc_ids:
+            return False
+        self._reported_exc_ids.add(exc_id)
+        self.reported_failures.append(failure)
+        return True
+
+    def resolve_failures(self) -> tuple[FailureInfo | None, list[FailureInfo]]:
+        """Return (primary_failure, associated_failures) using strict failure precedence."""
+        candidates: list[FailureInfo] = []
+        if self.terminal_failure is not None:
+            candidates.append(self.terminal_failure)
+        candidates.extend(self.reported_failures)
+        if self.http5xx_failure is not None:
+            candidates.append(self.http5xx_failure)
+
+        if not candidates:
+            return None, []
+        return candidates[0], candidates[1:]
+
+
+_session_var: ContextVar[RequestSession | None] = ContextVar("st_session", default=None)
 _in_recorder_var: ContextVar[bool] = ContextVar("st_in_recorder", default=False)
 
 
-def enter_request(req_id: str) -> tuple[Token[str | None], Token[list[Event] | None], Token[dict[str, int] | None]]:
-    """Bind a fresh request staging context and return reset tokens."""
-    t_req = _req_id_var.set(req_id)
-    t_stg = _staging_var.set([])
-    t_ord = _kind_ords_var.set({})
-    return t_req, t_stg, t_ord
+def enter_session(session: RequestSession) -> Token[RequestSession | None]:
+    """Bind a RequestSession to the current context and return the reset token."""
+    return _session_var.set(session)
 
 
-def exit_request(
-    tokens: tuple[Token[str | None], Token[list[Event] | None], Token[dict[str, int] | None]],
-) -> None:
-    """Restore context variables after a request completes."""
-    t_req, t_stg, t_ord = tokens
-    _req_id_var.reset(t_req)
-    _staging_var.reset(t_stg)
-    _kind_ords_var.reset(t_ord)
+def exit_session(token: Token[RequestSession | None]) -> None:
+    """Restore the previous RequestSession context."""
+    _session_var.reset(token)
 
 
-def get_req_id() -> str | None:
-    """Return the active request ID, if any."""
-    return _req_id_var.get()
-
-
-def get_staging() -> list[Event] | None:
-    """Return the active request event staging list, if any."""
-    return _staging_var.get()
-
-
-def next_ord(kind: str) -> int:
-    """Increment and return the per-kind ordinal for the active request."""
-    ords = _kind_ords_var.get()
-    if ords is None:
-        return 0
-    val = ords.get(kind, 0)
-    ords[kind] = val + 1
-    return val
+def get_session() -> RequestSession | None:
+    """Return the active RequestSession, if any."""
+    return _session_var.get()
 
 
 def is_in_recorder() -> bool:

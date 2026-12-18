@@ -11,7 +11,8 @@ from pydantic import BaseModel, Field
 
 from speedthinking.adapters.http import reset_replay_cursor, set_replay_cursor
 from speedthinking.events import BOUNDARY_KINDS, Event, FailureInfo, RequestRecord, compute_signature
-from speedthinking.runtime import configure, get_mode
+from speedthinking.recorder import ReplayIsolationError
+from speedthinking.runtime import ReplayAdapterUnavailableError, aclose, configure, get_mode
 
 Verdict = Literal["Matched", "Resolved", "Diverged", "Incomplete"]
 
@@ -130,6 +131,19 @@ class Replayer:
 
     async def replay(self, record: RequestRecord, failure: FailureInfo) -> ReplayReport:
         """Replay a single recorded failing request and classify the verdict."""
+        if record.incomplete:
+            return ReplayReport(
+                verdict="Incomplete",
+                signature_expected=failure.signature,
+                divergences=[
+                    Divergence(
+                        req=record.req,
+                        cursor=0,
+                        reason="recorded request capture is incomplete",
+                    )
+                ],
+            )
+
         req_events = [ev for ev in record.events if ev.kind == "request"]
         if not req_events:
             return ReplayReport(
@@ -152,6 +166,7 @@ class Replayer:
 
         observed_sig: str | None = None
         divergence_caught = False
+        fail_closed_error: str | None = None
 
         try:
             with socket_guard() as guard_stats:
@@ -174,13 +189,33 @@ class Replayer:
                             await client.request(method, path, headers=headers, content=str(body).encode("utf-8"))
                     except DivergenceError:
                         divergence_caught = True
+                    except (ReplayAdapterUnavailableError, ReplayIsolationError) as exc:
+                        fail_closed_error = str(exc)
                     except Exception as exc:
                         observed_sig, _ = compute_signature(exc)
         finally:
             reset_replay_cursor(cursor_token)
+            await aclose()
             configure(mode=prev_mode)
 
         unconsumed = cursor.remaining
+        if fail_closed_error is not None:
+            return ReplayReport(
+                verdict="Diverged",
+                signature_expected=failure.signature,
+                signature_observed=observed_sig,
+                divergences=[
+                    Divergence(
+                        req=record.req,
+                        cursor=cursor.consumed,
+                        reason=fail_closed_error,
+                    )
+                ],
+                consumed_events=cursor.consumed,
+                unconsumed_events=unconsumed,
+                connect_attempts=guard_stats["connect_attempts"],
+            )
+
         if divergence_caught or cursor.divergences:
             return ReplayReport(
                 verdict="Diverged",

@@ -42,6 +42,18 @@ class Event(BaseModel):
     t_ns: int
     dur_us: int = 0
     fp: str
+    incomplete: bool = False
+
+
+class FailureInfo(BaseModel):
+    """Failure metadata and line-number-independent signature for an incident."""
+
+    signature: str
+    exc_type: str
+    msg_sanitized: str | None = None
+    frames: list[dict[str, Any]] = Field(default_factory=list)
+    req: str
+    status_code: int = 500
 
 
 class RequestRecord(BaseModel):
@@ -55,17 +67,13 @@ class RequestRecord(BaseModel):
     had_auth: bool = False
     status_code: int | None = None
     exc_type: str | None = None
-
-
-class FailureInfo(BaseModel):
-    """Failure metadata and line-number-independent signature for an incident."""
-
-    signature: str
-    exc_type: str
-    msg_sanitized: str | None = None
-    frames: list[dict[str, Any]] = Field(default_factory=list)
-    req: str
-    status_code: int = 500
+    cancelled: bool = False
+    incomplete: bool = False
+    degraded: bool = False
+    dropped_events: int = 0
+    truncated_events: int = 0
+    approx_bytes: int = 0
+    associated_failures: list[FailureInfo] = Field(default_factory=list)
 
 
 def canonical_json(obj: Any) -> bytes:
@@ -113,3 +121,9 @@ def compute_signature(exc: BaseException) -> tuple[str, list[dict[str, Any]]]:
     raw = f"{type(exc).__name__}:{file_base}:{func_name}".encode("utf-8")
     sig = hashlib.sha1(raw).hexdigest()[:12]
     return sig, frames
+
+
+def compute_http5xx_signature(path: str, status_code: int) -> str:
+    """Compute a deterministic signature for 5xx responses without an exception."""
+    raw = f"HTTP5xx:{path}:{status_code}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:12]

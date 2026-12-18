@@ -1,4 +1,4 @@
-"""Minimal M0 redaction policy engine (idempotent, pre-buffer)."""
+"""Pre-buffer redaction and boundary-specific allowlist controls."""
 
 from __future__ import annotations
 
@@ -6,16 +6,59 @@ import hashlib
 import hmac
 import os
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 
 _PSEUDO_KEY = os.urandom(32)
 _PSEUDO_RE = re.compile(r"^(user|id)_[0-9a-f]{16}(@example\.test)?$")
 
 HEADERS_ALLOW = frozenset({"content-type", "accept", "content-length", "x-request-id"})
-DROP_FIELDS = frozenset({"password", "card_number", "cvv", "authorization"})
-KEEP_FIELDS = frozenset({"sku", "qty", "coupon", "eta_days", "fee"})
-HTTP_RESULT_KEEP_FIELDS = frozenset({"eta_days", "fee"})
+DROP_FIELDS = frozenset({"password", "card_number", "cvv", "authorization", "token", "secret"})
+
+HTTP_IN_KEEP_FIELDS = frozenset({"sku", "qty", "coupon"})
+HTTP_OUT_REQ_KEEP_FIELDS = frozenset({"sku", "qty", "coupon"})
+HTTP_OUT_RESP_KEEP_FIELDS = frozenset({"eta_days", "fee"})
+HTTP_RESP_KEEP_FIELDS = frozenset(
+    {"sku", "qty", "coupon", "eta_days", "fee", "total", "pct", "stock", "price", "version", "order_id", "eta_iso", "error"}
+)
+
+CACHE_KEEP_PREFIXES = ("stock:",)
+
+# Registered SQL statements: normalized_sql -> (param_rules, column_rules)
+SQL_ALLOWLIST: dict[str, tuple[list[str], dict[str, str]]] = {
+    "select stock from products where sku = ?": (
+        ["keep"],
+        {"stock": "keep"},
+    ),
+    "select stock, price, version from products where sku = ?": (
+        ["keep"],
+        {"stock": "keep", "price": "keep", "version": "keep"},
+    ),
+    "update products set stock = stock - ? where sku = ? and stock >= ?": (
+        ["keep", "keep", "keep"],
+        {},
+    ),
+    "update products set stock = stock + ? where sku = ?": (
+        ["keep", "keep"],
+        {},
+    ),
+    "select code, pct, expires_at from coupons where code = ?": (
+        ["keep"],
+        {"code": "keep", "pct": "keep", "expires_at": "keep"},
+    ),
+    "insert into orders (id, user_id, sku, qty, total, created_at) values (?, ?, ?, ?, ?, ?)": (
+        ["pseudo_id", "pseudo_id", "keep", "keep", "keep", "keep"],
+        {},
+    ),
+    "select id, email, name, role from users where email = ?": (
+        ["pseudo_email"],
+        {"id": "pseudo_id", "email": "pseudo_email", "name": "mask_shape", "role": "keep"},
+    ),
+    "select id, email, name, role from users where id = ?": (
+        ["pseudo_id"],
+        {"id": "pseudo_id", "email": "pseudo_email", "name": "mask_shape", "role": "keep"},
+    ),
+}
 
 
 def _hmac16(value: str) -> str:
@@ -98,13 +141,35 @@ def filter_headers(raw_headers: Iterable[tuple[bytes | str, bytes | str]]) -> tu
     return kept, had_auth
 
 
+def _apply_rule(value: Any, rule: str) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
+    if rule == "keep":
+        if isinstance(value, dict):
+            return {k: _apply_rule(v, "keep") for k, v in value.items() if str(k).lower() not in DROP_FIELDS}
+        if isinstance(value, list):
+            return [_apply_rule(item, "keep") for item in value]
+        return value
+    if rule == "pseudo_email":
+        return pseudo_email(str(value))
+    if rule == "pseudo_id":
+        return pseudo_id(str(value))
+    if rule == "mask_digits" and isinstance(value, (int, float)):
+        return mask_digits(value)
+    if isinstance(value, str):
+        return mask_shape(value)
+    if isinstance(value, (int, float)):
+        return mask_digits(value)
+    return mask_shape(str(value))
+
+
 def redact_data(
     data: Any,
     *,
-    keep_fields: frozenset[str] = KEEP_FIELDS,
+    keep_fields: frozenset[str] = HTTP_IN_KEEP_FIELDS,
     key: str | None = None,
 ) -> Any:
-    """Recursively redact a JSON-like payload according to field rules."""
+    """Recursively redact and deep-copy a JSON-like payload according to field rules."""
     if isinstance(data, dict):
         out: dict[str, Any] = {}
         for k, v in data.items():
@@ -128,3 +193,69 @@ def redact_data(
     if isinstance(data, (int, float)):
         return mask_digits(data)
     return mask_shape(str(data))
+
+
+def normalize_sql(sql: str) -> str:
+    """Normalize SQL whitespace and case for allowlist lookup."""
+    return " ".join(sql.strip().lower().split())
+
+
+def redact_sql_call(sql: str, params: Sequence[Any]) -> tuple[dict[str, Any], bool]:
+    """Redact registered SQL calls; exclude SQL and params for unregistered SQL."""
+    norm = normalize_sql(sql)
+    entry = SQL_ALLOWLIST.get(norm)
+    if entry is None:
+        return {"sql": "<unregistered>", "params_excluded": True}, True
+
+    param_rules, _ = entry
+    if len(params) != len(param_rules):
+        return {"sql": norm, "params_excluded": True}, True
+
+    redacted_params = [_apply_rule(val, rule) for val, rule in zip(params, param_rules)]
+    return {"sql": norm, "params": redacted_params}, False
+
+
+def redact_sql_rows(sql: str, rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    """Redact SQL query result rows using registered per-statement column allowlists."""
+    norm = normalize_sql(sql)
+    entry = SQL_ALLOWLIST.get(norm)
+    if entry is None:
+        return {"rows_excluded": True, "rowcount": len(rows)}, True
+
+    _, col_rules = entry
+    redacted_rows: list[dict[str, Any]] = []
+    for row in rows:
+        clean_row: dict[str, Any] = {}
+        for col, val in row.items():
+            col_lower = str(col).lower()
+            if col_lower in DROP_FIELDS:
+                continue
+            rule = col_rules.get(col_lower, "mask_shape")
+            clean_row[col] = _apply_rule(val, rule)
+        redacted_rows.append(clean_row)
+    return {"rows": redacted_rows, "rowcount": len(rows)}, False
+
+
+def is_cache_key_allowed(key: str) -> bool:
+    """Return True if cache key matches an explicit safe prefix."""
+    return key.startswith(CACHE_KEEP_PREFIXES)
+
+
+def redact_cache_key(key: str) -> tuple[str, bool]:
+    """Keep allowlisted cache key prefixes; mask unlisted keys and flag incomplete."""
+    if is_cache_key_allowed(key):
+        return key, False
+    return mask_shape(key), True
+
+
+def redact_cache_value(key: str, value: Any) -> tuple[Any, bool]:
+    """Snapshot and redact a cache value based on key allowlist."""
+    if value is None:
+        return None, False
+    if is_cache_key_allowed(key):
+        if isinstance(value, (int, float, bool)):
+            return value, False
+        if isinstance(value, str):
+            return mask_shape(value), False
+        return redact_data(value, keep_fields=HTTP_RESP_KEEP_FIELDS), False
+    return redact_data(value, keep_fields=frozenset()), True

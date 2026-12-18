@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import time
 from contextvars import ContextVar
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 import orjson
 
-from speedthinking.context import get_staging, is_in_recorder, next_ord, recorder_guard
 from speedthinking.events import Event, compute_fp
-from speedthinking.redact import HTTP_RESULT_KEEP_FIELDS, redact_data, strip_url
+from speedthinking.recorder import record_async
+from speedthinking.redact import HTTP_OUT_REQ_KEEP_FIELDS, HTTP_OUT_RESP_KEEP_FIELDS, redact_data, strip_url
 
 
 class ReplayCursorProtocol(Protocol):
@@ -35,83 +34,73 @@ def reset_replay_cursor(token: Any) -> None:
     _replay_cursor_var.reset(token)
 
 
-def _decode_json_or_none(raw: bytes) -> Any:
+def _decode_json_or_unsupported(raw: bytes) -> tuple[Any, bool]:
     if not raw:
-        return None
+        return None, False
     try:
-        return orjson.loads(raw)
+        return orjson.loads(raw), False
     except Exception:
-        return raw.decode("utf-8", errors="replace")
+        return None, True
 
 
-def _build_http_args(request: httpx.Request) -> dict[str, Any]:
+def _build_http_args(request: httpx.Request) -> tuple[dict[str, Any], bool]:
     raw_body = request.content
-    parsed_body = _decode_json_or_none(raw_body)
-    redacted_body = redact_data(parsed_body) if parsed_body is not None else None
+    parsed_body, unsupported = _decode_json_or_unsupported(raw_body)
+    if unsupported:
+        return {
+            "method": request.method,
+            "url": strip_url(str(request.url)),
+            "body": None,
+            "body_unsupported": True,
+        }, True
+
+    redacted_body = redact_data(parsed_body, keep_fields=HTTP_OUT_REQ_KEEP_FIELDS) if parsed_body is not None else None
     return {
         "method": request.method,
         "url": strip_url(str(request.url)),
         "body": redacted_body,
-    }
+    }, False
 
 
 class RecordingTransport(httpx.AsyncBaseTransport):
-    """httpx AsyncBaseTransport that records outbound HTTP interactions."""
+    """httpx AsyncBaseTransport that records outbound HTTP interactions via common recorder."""
 
-    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        *,
+        get_mode: Callable[[], str],
+        on_recorder_error: Callable[[], None] | None = None,
+    ) -> None:
         self._inner = inner
+        self._get_mode = get_mode
+        self._on_recorder_error = on_recorder_error
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        staging = get_staging()
-        if is_in_recorder() or staging is None:
+        async def _execute() -> httpx.Response:
             return await self._inner.handle_async_request(request)
 
-        t_ns = time.time_ns()
-        start_perf = time.perf_counter_ns()
-        args = _build_http_args(request)
-        fp = compute_fp("http_out", request.method, args)
-
-        recorded_error: dict[str, Any] | None = None
-        recorded_result: dict[str, Any] | None = None
-
-        try:
-            response = await self._inner.handle_async_request(request)
+        async def _capture_result(response: httpx.Response) -> tuple[dict[str, Any] | None, bool]:
             await response.aread()
-            parsed_resp = _decode_json_or_none(response.content)
-            recorded_result = {
+            parsed_resp, unsupported = _decode_json_or_unsupported(response.content)
+            if unsupported:
+                return {"status_code": response.status_code, "body": None, "body_unsupported": True}, True
+            return {
                 "status_code": response.status_code,
-                "body": redact_data(parsed_resp, keep_fields=HTTP_RESULT_KEEP_FIELDS)
+                "body": redact_data(parsed_resp, keep_fields=HTTP_OUT_RESP_KEEP_FIELDS)
                 if parsed_resp is not None
                 else None,
-            }
-            return response
-        except Exception as exc:
-            recorded_error = {
-                "type": f"{type(exc).__module__}.{type(exc).__qualname__}",
-                "msg": None,
-            }
-            raise
-        finally:
-            dur_us = (time.perf_counter_ns() - start_perf) // 1000
-            try:
-                with recorder_guard():
-                    event = Event(
-                        seq=len(staging),
-                        req="",  # populated by middleware when finalizing RequestRecord
-                        ord=next_ord("http_out"),
-                        phase="incident",
-                        kind="http_out",
-                        op=request.method,
-                        args=args,
-                        result=recorded_result,
-                        error=recorded_error,
-                        t_ns=t_ns,
-                        dur_us=dur_us,
-                        fp=fp,
-                    )
-                    staging.append(event)
-            except Exception:
-                pass
+            }, False
+
+        return await record_async(
+            mode=self._get_mode(),
+            kind="http_out",
+            op=request.method,
+            fn=_execute,
+            capture_args=lambda: _build_http_args(request),
+            capture_result=_capture_result,
+            on_recorder_error=self._on_recorder_error,
+        )
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -125,7 +114,7 @@ class ReplayTransport(httpx.AsyncBaseTransport):
         if cursor is None:
             raise RuntimeError("ReplayTransport invoked without an active ReplayCursor")
 
-        args = _build_http_args(request)
+        args, _ = _build_http_args(request)
         fp = compute_fp("http_out", request.method, args)
         event = cursor.consume("http_out", request.method, fp)
 
