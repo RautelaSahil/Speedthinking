@@ -131,7 +131,7 @@ async def test_replay_with_missing_adapter_fails_closed(tmp_path: Path) -> None:
     """Section 1.1 & 3: Replay mode fails closed on unimplemented replay adapters without calling real deps."""
     db_file = _setup_test_db(tmp_path)
     sink = MemorySink()
-    configure(config=STConfig(mode="record"), db_path=db_file, sink=sink)
+    configure(config=STConfig(mode="record", public_paths=("/boom",)), db_path=db_file, sink=sink)
 
     async def app_using_db(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["path"] == "/boom":

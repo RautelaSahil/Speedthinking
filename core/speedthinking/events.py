@@ -72,6 +72,8 @@ class RequestRecord(BaseModel):
     degraded: bool = False
     dropped_events: int = 0
     truncated_events: int = 0
+    redactions: dict[str, int] = Field(default_factory=dict)
+    essential_redaction: list[str] = Field(default_factory=list)
     approx_bytes: int = 0
     associated_failures: list[FailureInfo] = Field(default_factory=list)
 

@@ -110,13 +110,21 @@ async def test_all_demo_endpoints_record_events_in_memory(tmp_path: Path) -> Non
 
         # Verify happy-path checkout captured all 6 boundary kinds.
         checkout_rec, checkout_fail = items[4]
-        assert checkout_fail is None
+        assert checkout_fail is None and not checkout_rec.incomplete
+        subject = next(e.result["claims"]["sub"] for e in checkout_rec.events if e.kind == "auth")
+        insert = next(e for e in checkout_rec.events if e.args.get("sql", "").startswith("insert into orders"))
+        assert subject == insert.args["params"][1] and subject.startswith("id_")
         kinds = {ev.kind for ev in checkout_rec.events}
         assert {"request", "auth", "clock", "db", "cache", "http_out", "rand", "response"}.issubset(kinds)
         assert cust_token not in canonical_json(checkout_rec.model_dump()).decode("utf-8")
 
         # Verify Incident 3 trigger captured InventoryStateError + db rollback.
         inc3_rec, inc3_fail = items[6]
+        adjustment, _ = items[5]
+        request = next(e for e in adjustment.events if e.kind == "request")
+        update = next(e for e in adjustment.events if e.kind == "db" and e.op == "execute")
+        assert request.args["body"]["delta"] == update.args["params"][0] == -4
+        assert not adjustment.incomplete and not inc3_rec.incomplete
         assert inc3_fail is not None and inc3_fail.exc_type == "InventoryStateError"
         db_ops = [ev.op for ev in inc3_rec.events if ev.kind == "db"]
         assert "begin" in db_ops and "rollback" in db_ops

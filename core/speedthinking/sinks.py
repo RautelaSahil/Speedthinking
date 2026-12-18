@@ -27,6 +27,9 @@ class MemorySink:
     def emit(self, record: RequestRecord, failure: FailureInfo | None) -> None:
         """Append record+failure, evicting oldest entries if count or byte cap is exceeded."""
         size = max(1, record.approx_bytes)
+        if size > self.max_bytes:
+            self.evicted_count += 1
+            return
         while self._items and (
             len(self._items) >= self.max_records or (self.total_bytes + size) > self.max_bytes
         ):

@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Iterator
 
+from speedthinking.config import STConfig
+
 if TYPE_CHECKING:
     from speedthinking.events import Event, FailureInfo
 
@@ -17,10 +19,16 @@ class RequestSession:
         self,
         req_id: str,
         *,
+        config: STConfig | None = None,
         max_staging_bytes: int = 256 * 1024,
         max_event_bytes: int = 16 * 1024,
     ) -> None:
         self.req_id = req_id
+        self.config = config or STConfig()
+        self.route = ("", "")
+        self.redactions: dict[str, int] = {}
+        self.essential_redaction: list[str] = []
+        self.losses = 0
         self.max_staging_bytes = max_staging_bytes
         self.max_event_bytes = max_event_bytes
         self.events: list[Event] = []
@@ -37,6 +45,25 @@ class RequestSession:
         self._seq: int = 0
         self._kind_ords: dict[str, int] = {}
         self._reported_exc_ids: set[int] = set()
+
+    def _reserve_metadata(self, size: int) -> bool:
+        if self.staging_bytes + size > self.max_staging_bytes:
+            self.incomplete = self.budget_exhausted = True
+            return False
+        self.staging_bytes += size
+        return True
+
+    def count_rule(self, rule: str) -> None:
+        # Reserve space for the label, separators and counter once.
+        if rule in self.redactions or self._reserve_metadata(len(rule) + 24):
+            self.redactions[rule] = self.redactions.get(rule, 0) + 1
+
+    def lose(self, path: str | None = None) -> None:
+        """Only SDK-defined or configured labels may enter the report."""
+        self.incomplete = True
+        self.losses += 1
+        if path and path not in self.essential_redaction and self._reserve_metadata(len(path.encode()) + 4):
+            self.essential_redaction.append(path)
 
     def next_seq(self) -> int:
         """Allocate the next strictly monotonic sequence number for this request."""

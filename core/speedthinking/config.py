@@ -37,6 +37,26 @@ class STConfig:
     max_inflight_recorded: int = 32
     memory_sink_records: int = 128
     memory_sink_bytes: int = 16 * 1024 * 1024
+    # Exact, public values for the festival-shop demo. Unknown routes lose fidelity.
+    public_paths: tuple[str, ...] = (
+        "/", "/login", "/orders/checkout", "/admin/inventory/adjust", "/admin/cache/refresh",
+    )
+    public_skus: tuple[str, ...] = ("WINTER-BLANKET",)
+    public_coupons: tuple[str, ...] = ("WINTER25",)
+    # Additional required top-level JSON fields (method, route, scope, key, nullable).
+    # Declaring a field essential never grants permission to keep its raw value.
+    essential_fields: tuple[tuple[str, str, str, str, bool], ...] = ()
+    # (method, route, boundary field, semantics). Unknown uses are incomplete.
+    identity_uses: tuple[tuple[str, str, str, str], ...] = (
+        ("POST", "/orders/checkout", "request.body.email", "irrelevant"),
+        ("POST", "/orders/checkout", "request.body.user_id", "equality"),
+        ("POST", "/orders/checkout", "http_out.quote.request.user_id", "equality"),
+        ("POST", "/orders/checkout", "db.execute.orders.user_id", "equality"),
+        ("POST", "/orders/checkout", "db.execute.orders.id", "irrelevant"),
+        ("POST", "/orders/checkout", "auth.verify.claims.sub", "equality"),
+        ("POST", "/admin/inventory/adjust", "auth.verify.claims.sub", "irrelevant"),
+        ("POST", "/admin/cache/refresh", "auth.verify.claims.sub", "irrelevant"),
+    )
     excluded_body_paths: tuple[str, ...] = ("/login",)
 
     @classmethod

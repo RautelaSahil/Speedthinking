@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from speedthinking.adapters.clock import Clock
 from speedthinking.recorder import record_sync
-from speedthinking.redact import pseudo_id
+from speedthinking.redact import redact_claims
 
 
 class AuthResult(BaseModel):
@@ -114,12 +114,7 @@ class RecordingAuth:
         has_token = bool(token)
 
         def _capture_result(res: AuthResult) -> tuple[dict[str, Any], bool]:
-            sub_raw = str(res.claims.get("sub", ""))
-            redacted_claims = {
-                "sub": pseudo_id(sub_raw) if sub_raw else "",
-                "role": res.claims.get("role"),
-                "scope": res.claims.get("scope"),
-            }
+            redacted_claims = redact_claims(res.claims) if res.valid and not res.expired else {}
             return {
                 "valid": res.valid,
                 "expired": res.expired,

@@ -43,23 +43,17 @@ def _decode_json_or_unsupported(raw: bytes) -> tuple[Any, bool]:
         return None, True
 
 
-def _build_http_args(request: httpx.Request) -> tuple[dict[str, Any], bool]:
-    raw_body = request.content
-    parsed_body, unsupported = _decode_json_or_unsupported(raw_body)
+def _build_http_args(request: httpx.Request, *, replay: bool = False) -> tuple[dict[str, Any], bool]:
+    body, unsupported = _decode_json_or_unsupported(request.content)
+    # Replay fingerprints the actual call. Its inputs already came from the
+    # sanitized request, and re-keying them would break cross-process equality.
+    if not replay and not unsupported:
+        scope = "http_out.quote.request" if request.url.path == "/quote" else "http_out.request"
+        body = redact_data(body, keep_fields=HTTP_OUT_REQ_KEEP_FIELDS, scope=scope)
+    args = {"method": request.method, "url": strip_url(str(request.url), replay=replay), "body": body}
     if unsupported:
-        return {
-            "method": request.method,
-            "url": strip_url(str(request.url)),
-            "body": None,
-            "body_unsupported": True,
-        }, True
-
-    redacted_body = redact_data(parsed_body, keep_fields=HTTP_OUT_REQ_KEEP_FIELDS) if parsed_body is not None else None
-    return {
-        "method": request.method,
-        "url": strip_url(str(request.url)),
-        "body": redacted_body,
-    }, False
+        args["body_unsupported"] = True
+    return args, unsupported
 
 
 class RecordingTransport(httpx.AsyncBaseTransport):
@@ -83,14 +77,12 @@ class RecordingTransport(httpx.AsyncBaseTransport):
         async def _capture_result(response: httpx.Response) -> tuple[dict[str, Any] | None, bool]:
             await response.aread()
             parsed_resp, unsupported = _decode_json_or_unsupported(response.content)
+            quote = request.method == "POST" and request.url.path == "/quote" and response.is_success
+            scope = "http_out.quote.response" if quote else "http_out.response"
+            body = redact_data(parsed_resp, keep_fields=HTTP_OUT_RESP_KEEP_FIELDS, scope=scope)
             if unsupported:
                 return {"status_code": response.status_code, "body": None, "body_unsupported": True}, True
-            return {
-                "status_code": response.status_code,
-                "body": redact_data(parsed_resp, keep_fields=HTTP_OUT_RESP_KEEP_FIELDS)
-                if parsed_resp is not None
-                else None,
-            }, False
+            return {"status_code": response.status_code, "body": body}, False
 
         return await record_async(
             mode=self._get_mode(),
@@ -114,7 +106,7 @@ class ReplayTransport(httpx.AsyncBaseTransport):
         if cursor is None:
             raise RuntimeError("ReplayTransport invoked without an active ReplayCursor")
 
-        args, _ = _build_http_args(request)
+        args, _ = _build_http_args(request, replay=True)
         fp = compute_fp("http_out", request.method, args)
         event = cursor.consume("http_out", request.method, fp)
 

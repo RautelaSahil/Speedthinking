@@ -128,6 +128,7 @@ def record_sync(
         session.incomplete = True
         return fn()
 
+    prior_losses = session.losses
     args: dict[str, Any] = {}
     args_incomplete = False
     fp = ""
@@ -160,7 +161,7 @@ def record_sync(
                     kind=kind,
                     op=op,
                     args=args,
-                    args_incomplete=args_incomplete,
+                    args_incomplete=args_incomplete or session.losses != prior_losses,
                     fp=fp,
                     result=None,
                     result_incomplete=False,
@@ -186,7 +187,7 @@ def record_sync(
                     kind=kind,
                     op=op,
                     args=args,
-                    args_incomplete=args_incomplete,
+                    args_incomplete=args_incomplete or session.losses != prior_losses,
                     fp=fp,
                     result=result,
                     result_incomplete=result_incomplete,
@@ -226,6 +227,7 @@ async def record_async(
         session.incomplete = True
         return await fn()
 
+    prior_losses = session.losses
     args: dict[str, Any] = {}
     args_incomplete = False
     fp = ""
@@ -255,7 +257,7 @@ async def record_async(
                     kind=kind,
                     op=op,
                     args=args,
-                    args_incomplete=args_incomplete,
+                    args_incomplete=args_incomplete or session.losses != prior_losses,
                     fp=fp,
                     result=None,
                     result_incomplete=False,
@@ -284,7 +286,7 @@ async def record_async(
                 kind=kind,
                 op=op,
                 args=args,
-                args_incomplete=args_incomplete,
+                args_incomplete=args_incomplete or session.losses != prior_losses,
                 fp=fp,
                 result=result,
                 result_incomplete=result_incomplete,

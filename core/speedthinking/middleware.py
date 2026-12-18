@@ -26,7 +26,8 @@ from speedthinking.redact import (
     filter_headers,
     mask_shape,
     redact_data,
-    strip_url,
+    safe_path,
+    count,
 )
 from speedthinking.runtime import (
     _db_request_scope,
@@ -168,6 +169,7 @@ class STMiddleware:
         req_id = f"r-{next(self._req_counter):03d}"
         session = RequestSession(
             req_id,
+            config=cfg,
             max_staging_bytes=cfg.staging_bytes,
             max_event_bytes=cfg.max_event_bytes,
         )
@@ -177,7 +179,9 @@ class STMiddleware:
         method = str(scope.get("method", "GET"))
         path = str(scope.get("path", "/"))
         exclude_body = path in cfg.excluded_body_paths
-        headers_filtered, had_auth = filter_headers(scope.get("headers", []))
+        session.route = (method, path if path in cfg.public_paths else "")
+        had_auth = False
+        clean_path = "/_redacted"
 
         effective_body_cap = min(cfg.max_body_bytes, max(512, cfg.max_event_bytes - 1024))
         req_body_chunks: list[bytes] = []
@@ -237,7 +241,7 @@ class STMiddleware:
             session.try_stage(ev, payload_bytes)
 
         def _emit_request_event() -> None:
-            nonlocal req_emitted
+            nonlocal req_emitted, had_auth, clean_path
             if req_emitted:
                 return
             req_emitted = True
@@ -245,7 +249,9 @@ class STMiddleware:
                 with recorder_guard():
                     raw = b"".join(req_body_chunks)
                     req_body_chunks.clear()
-                    clean_path = strip_url(f"http://app{path}") if "?" in path else path
+                    prior_losses = session.losses
+                    clean_path = safe_path(path)
+                    headers_filtered, had_auth = filter_headers(scope.get("headers", []))
                     args: dict[str, Any] = {
                         "method": method,
                         "path": clean_path,
@@ -269,11 +275,8 @@ class STMiddleware:
                             args["body_unsupported"] = True
                             incomplete = True
                         else:
-                            args["body"] = (
-                                redact_data(parsed, keep_fields=HTTP_IN_KEEP_FIELDS)
-                                if parsed is not None
-                                else None
-                            )
+                            args["body"] = redact_data(parsed, keep_fields=HTTP_IN_KEEP_FIELDS)
+                    incomplete |= session.losses != prior_losses
                     del raw
                     _stage_event(
                         kind="request",
@@ -296,6 +299,7 @@ class STMiddleware:
                 with recorder_guard():
                     raw = b"".join(resp_body_chunks)
                     resp_body_chunks.clear()
+                    prior_losses = session.losses
                     status = resp_status if resp_status is not None else 200
                     args = {"status_code": status}
                     result: dict[str, Any] = {}
@@ -313,6 +317,7 @@ class STMiddleware:
                         parsed, unsupported = _decode_json_body(raw)
                         if unsupported:
                             if resp_content_type.startswith("text/"):
+                                count("mask_shape")
                                 result["body"] = mask_shape(raw.decode("utf-8", errors="replace"))
                             else:
                                 result["body"] = None
@@ -320,10 +325,11 @@ class STMiddleware:
                                 incomplete = True
                         else:
                             result["body"] = (
-                                redact_data(parsed, keep_fields=HTTP_RESP_KEEP_FIELDS)
+                                redact_data(parsed, keep_fields=HTTP_RESP_KEEP_FIELDS, scope="response.body")
                                 if parsed is not None
                                 else None
                             )
+                    incomplete |= session.losses != prior_losses
                     del raw
                     _stage_event(
                         kind="response",
@@ -451,7 +457,6 @@ class STMiddleware:
                         and session.terminal_failure is None
                         and not session.reported_failures
                     ):
-                        clean_path = strip_url(f"http://app{path}") if "?" in path else path
                         session.http5xx_failure = FailureInfo(
                             signature=compute_http5xx_signature(clean_path, resp_status),
                             exc_type="HTTP5xx",
@@ -486,6 +491,8 @@ class STMiddleware:
                         degraded=session.degraded,
                         dropped_events=session.dropped_events,
                         truncated_events=session.truncated_events,
+                        redactions=session.redactions,
+                        essential_redaction=session.essential_redaction,
                         approx_bytes=session.staging_bytes + 256,
                         associated_failures=associated_failures,
                     )

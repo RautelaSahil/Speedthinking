@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any, ContextManager
 
 import httpx
@@ -118,16 +119,7 @@ class _RuntimeState:
         if config is not None:
             new_cfg = config
         elif mode is not None:
-            new_cfg = STConfig(
-                mode=mode,
-                max_body_bytes=self.config.max_body_bytes,
-                max_event_bytes=self.config.max_event_bytes,
-                staging_bytes=self.config.staging_bytes,
-                max_inflight_recorded=self.config.max_inflight_recorded,
-                memory_sink_records=self.config.memory_sink_records,
-                memory_sink_bytes=self.config.memory_sink_bytes,
-                excluded_body_paths=self.config.excluded_body_paths,
-            )
+            new_cfg = replace(self.config, mode=mode)
         else:
             new_cfg = STConfig.from_env()
 
