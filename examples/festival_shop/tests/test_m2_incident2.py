@@ -21,7 +21,9 @@ async def test_local_incident(tmp_path, login, retry):
     db = str(tmp_path / "shop.db")
     seed_database(db)
     transport = httpx.ASGITransport(app=delivery)
-    cfg = STConfig(mode="record", pre_window_s=0.25, post_window_s=0.1,
+    # The recovery checkout commits a real SQLite transaction. Allow scheduling
+    # and disk latency while still requiring both requests before timer expiry.
+    cfg = STConfig(mode="record", pre_window_s=0.25, post_window_s=1.0 if retry else 0.1,
                    spool_dir=str(tmp_path / "spool"), app_version="demo-test")
     configure(config=cfg, cache=TTLCache(), db_path=db, http_transport=transport,
               jwt_secret="test-only-private-key-for-shop-12345")

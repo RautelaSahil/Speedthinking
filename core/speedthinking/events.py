@@ -65,6 +65,7 @@ class RequestRecord(BaseModel):
     started_ns: int
     ended_ns: int
     started_mono: float | None = Field(default=None, exclude=True)
+    response_class: str | None = Field(default=None, exclude=True)
     events: list[Event] = Field(default_factory=list)
     had_auth: bool = False
     status_code: int | None = None
@@ -78,6 +79,13 @@ class RequestRecord(BaseModel):
     essential_redaction: list[str] = Field(default_factory=list)
     approx_bytes: int = 0
     associated_failures: list[FailureInfo] = Field(default_factory=list)
+
+
+def response_class(content_type: str, length: int) -> str:
+    if length == 0:
+        return "empty"
+    media = content_type.partition(";")[0].strip().lower()
+    return "json" if media == "application/json" or media.endswith("+json") else "text"
 
 
 def canonical_json(obj: Any) -> bytes:

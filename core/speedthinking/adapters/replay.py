@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from typing import Any, Sequence
 
 from .auth import AuthResult
-from ..matching import boundary, DivergenceError, UnsupportedRecording
+from ..matching import boundary, DivergenceError, UnsupportedRecording, scope_var
 from ..redact import normalize_sql
 
 
@@ -37,7 +37,9 @@ class ReplayDb:
 
     @contextmanager
     def transaction(self):
+        scope = scope_var.get()
         boundary("db", "begin", {})
+        scope.in_transaction = True
         try:
             yield
         except (DivergenceError, UnsupportedRecording):
@@ -47,6 +49,8 @@ class ReplayDb:
             raise
         else:
             boundary("db", "commit", {})
+        finally:
+            scope.in_transaction = False
 
 
 class ReplayCache:

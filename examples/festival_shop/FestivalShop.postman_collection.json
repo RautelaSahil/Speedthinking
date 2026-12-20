@@ -1,0 +1,51 @@
+{
+  "info": {
+    "name": "Festival Shop · Speedthinking",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Use a private adminToken environment value. For inventory run only B and E, with the two checkout attempts between them."
+  },
+  "item": [
+    {
+      "name": "B · Remove five blankets",
+      "request": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/admin/inventory/adjust",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{adminToken}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"sku\": \"WINTER-BLANKET\",\n  \"delta\": -5\n}"
+        }
+      }
+    },
+    {
+      "name": "E · Refresh stock cache",
+      "request": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/admin/cache/refresh",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Authorization",
+            "value": "Bearer {{adminToken}}"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"sku\": \"WINTER-BLANKET\"\n}"
+        }
+      }
+    }
+  ]
+}

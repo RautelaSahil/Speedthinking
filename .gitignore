@@ -7,6 +7,11 @@ __pycache__/
 dist/
 build/
 st_spool/
+examples/festival_shop/experiment-*/
+.st_dashboard/
+samconfig.toml
+.aws-sam/
+node_modules/
 incidents/
 *.db
 .DS_Store

@@ -71,6 +71,20 @@ def event_lines(entries):
             seq += 1
 
 
+def _outcome(entry):
+    r, failure = entry.record, entry.failure
+    status = next((e.args.get("status_code") for e in r.events if e.kind == "response"), None)
+    kind = "response"
+    if failure:
+        if failure.exc_type == "HTTP5xx":
+            kind = "http5xx"
+        else:
+            kind = "raise" if any(e.kind == "exception" and e.op == "raise" for e in r.events) else "report"
+    return dict(version=1, kind=kind, status=status, body_class=r.response_class,
+                exc_type=failure.exc_type if failure else None,
+                signature=failure.signature if failure else None)
+
+
 def report_chunks(report, entries, anchor):
     # The per-request timing table is the only large report field.
     yield orjson.dumps(report)[:-1] + b',"timings":['
@@ -79,7 +93,8 @@ def report_chunks(report, entries, anchor):
             yield b","
         r = entry.record
         yield orjson.dumps(dict(req=r.req, phase=phase, started_ns=r.started_ns, ended_ns=r.ended_ns,
-                               start_s=entry.start-anchor, completion_s=entry.at-anchor))
+                               start_s=entry.start-anchor, completion_s=entry.at-anchor,
+                               outcome=_outcome(entry)))
     yield b"]}"
 
 

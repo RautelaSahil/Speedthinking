@@ -1,0 +1,1 @@
+"""Speedthinking local product surfaces."""

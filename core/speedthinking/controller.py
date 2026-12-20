@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 
 from .assembler import PackageTooLarge
+from .activity import log, request_finished
 from .ring import Entry, Job, Retention, RingBuffer
 from .sinks import LocalSink, SpoolFull
 
@@ -33,6 +34,9 @@ class IncidentController:
         self.started = clock()
         if cfg.retention_bytes < cfg.staging_bytes * cfg.max_inflight_recorded + 576:
             raise ValueError("Retention must cover staging and at least one record")
+        if writer is None and cfg.sink == "aws":
+            from .outbox import AwsSink
+            writer = AwsSink(cfg)
         self.writer = writer if writer is not None else LocalSink(cfg)
         self.budget = Retention(cfg.retention_bytes, cfg.staging_bytes * cfg.max_inflight_recorded)
         self.ring = RingBuffer(cfg, self.budget)
@@ -48,6 +52,8 @@ class IncidentController:
         self.closed = False
         self.stats = Counter()
         self.active = self.skipped = 0
+        self.recorded = 0
+        self.last_recorded = None
 
     def admission(self, accepted, entering):
         if self.closed or asyncio.get_running_loop() is not self.loop:
@@ -57,6 +63,7 @@ class IncidentController:
         else:
             self.skipped += 1 if entering else -1
             if entering:
+                log("admission_dropped")
                 self._expire(self.clock())
                 if self.window:
                     self.window.post_loss["admission"] += 1
@@ -64,6 +71,7 @@ class IncidentController:
                 self.ring.loss.add(self.clock(), "admission")
 
     def lost(self):
+        log("finalization_failed")
         if not self.closed and asyncio.get_running_loop() is self.loop:
             now = self.clock()
             self._expire(now)
@@ -102,6 +110,7 @@ class IncidentController:
         now = self.clock()
         self._expire(now)
         entry = Entry.capture(record, failure, now)
+        request_finished(record)
         if self.window:
             window = self.window
             reason = None
@@ -110,10 +119,13 @@ class IncidentController:
             elif not self.budget.acquire(entry):
                 reason = "retention"
             if reason:
+                log("post_dropped", req=record.req, reason=reason)
                 window.post_loss[reason] += 1
                 self._finish(reason, now)
             else:
                 window.post.append(entry)
+                if failure:
+                    log("failure_merged", req=record.req, trigger=window.trigger.record.req)
                 window.size += entry.size
                 if len(window.post) >= self.cfg.post_max_requests:
                     self._finish("post_count", now)
@@ -123,9 +135,16 @@ class IncidentController:
             sig = failure.signature
             if sig in self.pending or now < self.cooldown.get(sig, float("-inf")):
                 self.stats["suppressed"] += 1
+                log("suppressed", req=record.req, reason="pending" if sig in self.pending else "cooldown",
+                    remaining_ms=max(0, int((self.cooldown.get(sig, now)-now)*1000)))
             else:
                 self._open(entry)
         self.ring.append(entry)
+        if self.ring.items and self.ring.items[-1] is entry:
+            self.recorded += 1
+            self.last_recorded = time.time()
+        else:
+            log("history_dropped", req=record.req)
 
     def _open(self, trigger):
         now = trigger.at
@@ -137,6 +156,7 @@ class IncidentController:
                 for prev in acquired:
                     self.budget.release(prev)
                 self.stats["retention_rejections"] += 1
+                log("trigger_rejected", reason="retention", req=trigger.record.req)
                 self._cool(sig, False)
                 return
             acquired.append(item)
@@ -145,6 +165,7 @@ class IncidentController:
             loss["admission"] += self.skipped
         self.pending.add(sig)
         self.window = Window(pre, trigger, now+self.cfg.post_window_s, dict(loss))
+        log("triggered", req=trigger.record.req, post_seconds=self.cfg.post_window_s)
         if self.cfg.post_window_s:
             self._schedule(self.window)
         else:
@@ -152,6 +173,7 @@ class IncidentController:
 
     def _finish(self, reason, now):
         w, self.window = self.window, None
+        log("window_closed", req=w.trigger.record.req, reason=reason, post=len(w.post))
         if self.timer:
             self.timer.cancel()
             self.timer = None
@@ -183,14 +205,15 @@ class IncidentController:
         for item in chain(job.pre, (job.trigger,), job.post):
             self.budget.release(item)
         self.stats[outcome] += 1
-        self._cool(job.trigger.failure.signature, outcome == "published")
+        log(outcome, req=job.trigger.record.req)
+        self._cool(job.trigger.failure.signature, outcome in ("published", "spooled"))
 
     def _done(self, job, future):
         self.running = None
         try:
             self.stats["last_package_bytes"] = future.result()
             self.stats["last_latency_ms"] = int((self.clock()-job.trigger.at)*1000)
-            outcome = "published"
+            outcome = "spooled" if self.cfg.sink == "aws" else "published"
         except PackageTooLarge:
             outcome = "oversize_packages"
         except SpoolFull:
@@ -211,6 +234,8 @@ class IncidentController:
         if self.closed:
             return
         self.closed = True
+        if self.cfg.sink == "aws" and hasattr(self.writer, "close"):
+            self.writer.close()
         now = self.clock()
         self._expire(now)
         if self.window:

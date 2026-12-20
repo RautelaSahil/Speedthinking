@@ -9,6 +9,7 @@ import time
 from typing import Any, Awaitable, Callable
 
 import orjson
+from speedthinking.activity import log
 
 from speedthinking.context import RequestSession, enter_session, exit_session, get_session, is_in_recorder, recorder_guard
 from speedthinking.events import (
@@ -18,6 +19,7 @@ from speedthinking.events import (
     compute_fp,
     compute_http5xx_signature,
     compute_signature,
+    response_class,
 )
 from speedthinking.recorder import fit_event_payload
 from speedthinking.redact import (
@@ -127,6 +129,7 @@ class STMiddleware:
         self.recorder_errors = 0
 
     def _mark_error(self, session: RequestSession | None = None) -> None:
+        log("recorder_error", req=session.req_id if session else None)
         self.recorder_errors += 1
         _inc_recorder_error()
         if session is not None:
@@ -502,6 +505,7 @@ class STMiddleware:
                         started_ns=started_ns,
                         ended_ns=ended_ns,
                         started_mono=started_mono,
+                        response_class=response_class(resp_content_type, resp_total_bytes) if resp_emitted else None,
                         events=list(session.events),
                         had_auth=had_auth,
                         status_code=final_status,

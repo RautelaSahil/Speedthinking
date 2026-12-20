@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Festival Shop · Winter blanket</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff9ee;color:#164d40;font:16px/1.5 'Segoe UI',sans-serif}
+header,main,footer{width:min(1100px,91%);margin:auto}header,footer{display:flex;align-items:center;justify-content:space-between;padding:24px 0;border-bottom:1px solid #cdd4c8}
+header b{font: bold 28px Georgia;letter-spacing:-1.2px}small{font:600 12px 'Segoe UI';letter-spacing:2px}
+main{display:grid;grid-template-columns:1.18fr 1fr;gap:7%;align-items:center;padding:40px 0}
+.picture{background:#eee4d3;border-radius:4px;display:block;width:100%}
+h1{font:normal clamp(36px,4.1vw,60px)/1 Georgia;letter-spacing:-2px;margin:14px 0}
+.price{font-size:24px;font-weight:600}.tag,#message{color:#992f40}p{max-width:40ch;color:#47655d}
+.fields{display:grid;grid-template-columns:1fr 2fr;gap:15px}label{font-size:14px;font-weight:600}
+input,button{font:inherit;border:1px solid #99aaa0;background:transparent;color:inherit;border-radius:4px;padding:12px;width:100%;margin-top:6px}
+button{background:#164d40;color:white;font-weight:600;cursor:pointer;margin:16px 0 9px}
+button:hover{background:#0d3c31}button:disabled{opacity:.6;cursor:wait}
+#stock{display:block;margin:17px 0;font-weight:600}#message{min-height:48px;font-weight:600}
+footer{border:0;border-top:1px solid #cdd4c8;color:#567166;font-size:13px}
+@media(max-width:700px){main{display:block}.picture{margin-bottom:28px}header small{display:none}}
+header nav{display:flex;gap:22px}header a{font:600 14px 'Segoe UI',sans-serif;color:inherit;text-underline-offset:4px}
+</style></head>
+<body><header><b>✳ Festival Shop</b><nav><a href="http://127.0.0.1:8100/" target="workspace">Speedthinking ↗</a></nav></header>
+<main><img class="picture" src="/static/blanket.svg" alt="Folded evergreen, cream and cranberry plaid blanket with fringe">
+<section><small class="tag">HOME &nbsp; / &nbsp; THROWS</small><h1>Winter blanket</h1>
+<span class="price">₹100</span>
+<p>Evergreen plaid with a soft fringed edge. Made for slow mornings and long winter evenings.</p>
+<strong id="stock" aria-live="polite">Checking availability…</strong>
+<form><div class="fields"><label>Quantity<input type="number" min="1" value="2" max="50" id="qty" required></label>
+<label>Coupon code<input placeholder="Optional" id="coupon" autocomplete="off"></label></div>
+<button disabled>Checkout</button></form><div id="message" role="status"></div></section></main>
+<footer><span>Festival Shop &nbsp; / &nbsp; Local demo</span><span>No payment required</span></footer>
+<script>
+const byId=id=>document.getElementById(id),button=document.querySelector("button"),stock=byId("stock"),msg=byId("message")
+const sku="WINTER-BLANKET"
+let token,available
+async function start(){
+ const info=await (await fetch("/ui/bootstrap",{headers:{"X-Shop-UI":"1"}})).json()
+ token=info.token
+ const ready=Date.now()+info.wait*1000
+ while(Date.now()<ready){
+  stock.textContent="Demo warming up · "+Math.ceil((ready-Date.now())/1000)+"s"
+  await new Promise(r=>setTimeout(r,300))
+ }
+ const product=await (await fetch("/products/"+sku)).json()
+ if(!Number.isInteger(product.stock))throw Error()
+ available=product.stock
+ stock.textContent=available+" in stock"
+ button.disabled=false
+}
+start().catch(()=>stock.textContent="Shop unavailable. Please reload.")
+document.querySelector("form").onsubmit=async e=>{
+ e.preventDefault()
+ if(button.disabled)return
+ button.disabled=true
+ msg.textContent="Checking your order…"
+ try{
+  const body={sku,qty:byId("qty").valueAsNumber},code=byId("coupon").value.trim()
+  if(code)body.coupon=code
+  const res=await fetch("/orders/checkout",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify(body)})
+  if(res.ok){
+   const order=await res.json()
+   available-=order.qty
+   stock.textContent=available+" remaining based on this session"
+   msg.textContent="Order confirmed · ₹"+order.total+" · Delivery in "+order.eta_iso.slice(0,10)
+  }
+  else msg.textContent=({409:"Out of stock · 409. No order was placed.",401:"Session expired. Reload this page.",500:"Checkout failed · 500. Please try again."})[res.status]||"Order declined · "+res.status
+ }catch{msg.textContent="Shop connection lost."}
+ finally{button.disabled=false}
+}
+</script></body></html>

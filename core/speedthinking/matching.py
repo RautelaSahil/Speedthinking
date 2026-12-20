@@ -45,6 +45,7 @@ class ReplayCursor:
         self._idx = 0
         self.divergences: list[Divergence] = []
         self.unsupported: str | None = None
+        self.matched: list[Event] = []
 
     @property
     def consumed(self):
@@ -60,7 +61,7 @@ class ReplayCursor:
                                                reason=reason, expected=expected, actual=actual))
         raise DivergenceError(self.divergences[0])
 
-    def consume(self, kind: str, op: str, fp: str) -> Event:
+    def consume(self, kind: str, op: str, fp: str, args=None) -> Event | None:
         if self.divergences:
             raise DivergenceError(self.divergences[0])
         if self.unsupported:
@@ -72,6 +73,7 @@ class ReplayCursor:
         if (kind, op, fp) != (event.kind, event.op, event.fp):
             self.fail("boundary call mismatch", f"{event.kind}:{event.op}:{event.fp}", actual)
         self._idx += 1
+        self.matched.append(event)
         return event
 
 
@@ -80,6 +82,8 @@ class ReplayScope:
     cursor: ReplayCursor
     http: httpx.AsyncClient
     executing: bool = False
+    closed: bool = False
+    in_transaction: bool = False
 
 
 scope_var: ContextVar[ReplayScope | None] = ContextVar("st_replay_scope", default=None)
@@ -87,8 +91,8 @@ scope_var: ContextVar[ReplayScope | None] = ContextVar("st_replay_scope", defaul
 
 def boundary(kind: str, op: str, args: dict[str, Any], *, request=None) -> dict:
     scope = scope_var.get()
-    if scope is None:
-        raise RuntimeError("Missing replay scope")
+    if scope is None or scope.closed:
+        raise RuntimeError("Missing replay scope or closed request")
     cursor = scope.cursor
     if not scope.executing:
         cursor.fail("dependency used outside request execution")
@@ -96,7 +100,9 @@ def boundary(kind: str, op: str, args: dict[str, Any], *, request=None) -> dict:
         fp = compute_fp(kind, op, args)
     except Exception:
         cursor.fail("unsupported boundary arguments")
-    event = cursor.consume(kind, op, fp)
+    event = cursor.consume(kind, op, fp, args)
+    if event is None:  # verification-only effect, never a result-bearing call
+        return {}
     if event.error is not None:
         error = ERROR_TYPES.get(kind, {}).get(event.error.get("type"))
         if error is None:

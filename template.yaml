@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Speedthinking private incident archives (Mumbai)
+Parameters:
+  ApiKeySha256:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+    Description: SHA-256 hex digest of the application key
+    NoEcho: true
+  TicketSecret:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+    Description: Independent random 32-byte ticket secret in hex
+    NoEcho: true
+Rules:
+  ProjectOnly:
+    Assertions:
+      - Assert:
+          Fn::And:
+            - Fn::Equals: [!Ref AWS::AccountId, '437441167894']
+            - Fn::Equals: [!Ref AWS::Region, ap-south-1]
+            - Fn::Not:
+                - Fn::Equals: [!Ref ApiKeySha256, !Ref TicketSecret]
+        AssertDescription: Use the project account in Mumbai and independent parameters.
+Resources:
+  Archives:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - {Id: Staging, Status: Enabled, Prefix: uploads/, ExpirationInDays: 1}
+          - {Id: Incidents, Status: Enabled, Prefix: incidents/, ExpirationInDays: 30}
+          - {Id: Summaries, Status: Enabled, Prefix: published/, ExpirationInDays: 30}
+  SecureTransport:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Archives
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt Archives.Arn
+              - !Sub '${Archives.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 5
+        ThrottlingBurstLimit: 10
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/speedthinking/${AWS::StackName}/api'
+      RetentionInDays: 14
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: python3.12
+      Architectures: [arm64]
+      CodeUri: backend/src/
+      Handler: handler.handler
+      MemorySize: 256
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref ApiLogs
+      Environment:
+        Variables:
+          BUCKET: !Ref Archives
+          API_KEY_SHA256: !Ref ApiKeySha256
+          TICKET_SECRET: !Ref TicketSecret
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource:
+                - !Sub '${Archives.Arn}/uploads/*'
+                - !Sub '${Archives.Arn}/incidents/*'
+                - !Sub '${Archives.Arn}/published/*'
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt Archives.Arn
+              Condition:
+                StringLike:
+                  s3:prefix: [published/, 'published/*']
+      Events:
+        Register:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /incidents, Method: POST, PayloadFormatVersion: '2.0'}
+        Complete:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: '/incidents/{id}/complete', Method: POST, PayloadFormatVersion: '2.0'}
+        List:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /incidents, Method: GET, PayloadFormatVersion: '2.0'}
+        Detail:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: '/incidents/{id}', Method: GET, PayloadFormatVersion: '2.0'}
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  ArchiveBucket:
+    Value: !Ref Archives

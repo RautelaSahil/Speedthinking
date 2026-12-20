@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "speedthinking-workspace"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["speedthinking", "fastapi>=0.115", "uvicorn>=0.30", "httpx>=0.27"]
+
+[project.entry-points."speedthinking.commands"]
+dashboard = "dashboard.__main__:register"
+demo = "examples.festival_shop.launcher:register"
+
+[project.entry-points."speedthinking.workspace"]
+local = "examples.festival_shop.integration:festival"
+
+[tool.uv.sources]
+speedthinking = { path = "core", editable = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["dashboard", "examples"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "psutil>=7.2.2"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--import-mode=importlib"
+pythonpath = [".", "examples/festival_shop", "examples/festival_shop/tests", "core/tests"]
+testpaths = ["core/tests", "examples/festival_shop/tests", "backend/tests"]

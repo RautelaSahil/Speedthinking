@@ -44,6 +44,7 @@ class STConfig:
     sink: str = "local"
     spool_dir: str = "st_spool"
     app_version: str = ""
+    demo_generated_order_ids: bool = False
     pre_window_s: float = 30
     post_window_s: float = 15
     post_max_requests: int = 50

@@ -167,7 +167,7 @@ class _RuntimeState:
 
     def startup(self) -> None:
         """Initialize runtime-owned shared HTTP client."""
-        if self.config.mode == "record" and not self.explicit_sink and self.config.sink == "local":
+        if self.config.mode == "record" and not self.explicit_sink and self.config.sink in ("local", "aws"):
             if self.controller is None or (self.controller.closed and self.controller.idle.is_set()):
                 try:
                     self.controller = IncidentController(self.config)
@@ -342,8 +342,14 @@ def get_sink() -> RecordSink:
 def get_runtime_stats() -> dict[str, int]:
     """Return recorder error and dropped inflight counters."""
     controller = _state.controller
+    uploads = {}
+    if controller and controller.cfg.sink == "aws" and hasattr(controller.writer, "snapshot"):
+        snapshot = controller.writer.snapshot()
+        uploads = dict(upload_failures=snapshot["failed"], pending_uploads=snapshot["pending"],
+                       published=snapshot["published"])
     return {
         **(dict(controller.stats, retention_high_water=controller.budget.peak) if controller else {}),
+        **uploads,
         "recorder_errors": _state.recorder_errors,
         "dropped_inflight_requests": _state.dropped_inflight_requests,
     }

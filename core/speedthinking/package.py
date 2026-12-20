@@ -26,6 +26,7 @@ MAX_METADATA = 8 << 20
 MAX_LINE = 256 << 10
 MAX_EVENTS = 100_000
 MAX_DEPTH = 32
+MAX_INTERVAL_REQUESTS = 4096
 MEMBERS = {"manifest.json", "failure.json", "events.jsonl", "capture-report.json"}
 OPERATIONS = {
     "auth": {"verify"}, "clock": {"now", "monotonic"}, "rand": {"random", "hex"},
@@ -53,10 +54,23 @@ def needed(condition, reason="invalid or missing operation data"):
 
 
 @dataclass
+class Step:
+    record: RequestRecord
+    request: Event
+    response: Event | None
+    failure: FailureInfo | None
+
+
+@dataclass
 class Package:
     trigger: RequestRecord
     failure: FailureInfo
     coverage: dict
+    steps: list[Step]
+    incident_id: str = ""
+    events_sha256: str = ""
+    created_at: str = ""
+    repeat_count: int = 0
 
 
 def _object(pairs):
@@ -120,7 +134,7 @@ def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _operation(event):
+def _operation(event, generated=()):
     kind, op, a, r = event.kind, event.op, event.args, event.result
     require(op in OPERATIONS[kind], "unsupported trigger operation", "UNSUPPORTED_TRIGGER_OPERATION")
     for payload in (a, r):
@@ -165,8 +179,9 @@ def _operation(event):
                 needed(_number(value))
             else:
                 needed(type(value) is str)
-        require(table != "orders" or "id" not in fields,
-                "generated order ID cannot be reconstructed", "UNSUPPORTED_TRANSFORMATION")
+        if table == "orders" and "id" in fields:
+            require(a["params"][fields.index("id")] in generated,
+                    "generated order ID cannot be reconstructed", "UNSUPPORTED_TRANSFORMATION")
     elif kind == "cache":
         needed(isinstance(a.get("key"), str) and a["key"].startswith("stock:")
                and a["key"][6:] in get_config().public_skus, "unknown stock cache key")
@@ -258,19 +273,28 @@ def _essential_fields(request, events):
                     "UNSUPPORTED_TRANSFORMATION")
 
 
-def validate_trigger(record, failure):
+def validate_trigger(record, failure, *, primary=True):
     events = record.events
     needed(not (record.incomplete or record.degraded or record.essential_redaction
                 or record.dropped_events or record.truncated_events or any(e.incomplete for e in events)),
            "incomplete trigger")
     requests = [e for e in events if e.kind == "request"]
-    needed(len(requests) == 1 and failure.req == record.req, "missing or ambiguous request")
+    needed(len(requests) == 1 and (failure is None or failure.req == record.req), "missing or ambiguous request")
+    generated = set()
     for event in events:
-        _operation(event)
+        _operation(event, generated)
+        if (event.kind == "rand" and event.op == "hex" and event.args == {"nbytes": 4}
+                and event.result and requests[0].op == "POST"
+                and requests[0].args.get("path") == "/orders/checkout"):
+            generated.add("ord-" + event.result["value"])
     needed(sum(e.kind == "response" for e in events) <= 1, "ambiguous response")
     _essential_fields(requests[0], events)
     raises = [e for e in events if e.kind == "exception" and e.op == "raise"]
-    if failure.exc_type == "HTTP5xx":
+    if failure is None:
+        require(not any(e.kind == "exception" for e in events)
+                and any(e.kind == "response" and e.args["status_code"] < 500 for e in events),
+                "missing normal outcome", "MISSING_REQUEST_OUTCOMES")
+    elif failure.exc_type == "HTTP5xx":
         responses = [e for e in events if e.kind == "response"]
         require(not any(e.kind == "exception" for e in events) and len(responses) == 1
                 and responses[0].args["status_code"] == failure.status_code >= 500
@@ -278,13 +302,51 @@ def validate_trigger(record, failure):
                 "ambiguous HTTP failure", "UNSUPPORTED_FAILURE_MODE")
     else:
         require(len(raises) == 1 and raises[0].args.get("exc_type") == failure.exc_type
-                and failure.frames and failure.status_code == 500
+                and (failure.frames or not primary) and failure.status_code == 500
                 and not any(e.op == "cancel" for e in events),
                 "primary exception was handled or ambiguous", "UNSUPPORTED_FAILURE_MODE")
     return requests[0]
 
 
-def _load(path):
+def _interval_step(record, row, primary):
+    response = next((e for e in record.events if e.kind == "response"), None)
+    status = response.args.get("status_code") if response else None
+    outcome = row.get("outcome")
+    failure = primary
+    if outcome is None:
+        # Legacy failure counts cannot identify a particular failed request.
+        if not primary:
+            require(not any(e.kind == "exception" for e in record.events)
+                    and type(status) is int and status < 500,
+                    "legacy failure lacks per-request evidence", "MISSING_REQUEST_OUTCOMES")
+            body = (response.result or {}).get("body")
+            # A legacy string can be masked text or a JSON string. Only
+            # require the class when the stored value establishes it.
+            record.response_class = "json" if type(body) in (list, dict, bool, float, int) else None
+    else:
+        require(type(outcome) is dict and type(outcome["version"]) is int and outcome["version"] == 1)
+        require(type(outcome["status"]) is type(status) and outcome["status"] == status)
+        record.response_class = outcome["body_class"]
+        require(record.response_class in ("json", "text", "empty", None))
+        require((response is None) == (record.response_class is None), "missing response class")
+        kind = outcome["kind"]
+        if kind == "response":
+            require(not primary and outcome["exc_type"] is None and outcome["signature"] is None)
+        else:
+            require(kind in ("raise", "http5xx"), "unsupported primary failure", "UNSUPPORTED_FAILURE_MODE")
+            require(re.fullmatch("[0-9a-f]{12}", outcome["signature"])
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", outcome["exc_type"])
+                    and (kind == "http5xx") == (outcome["exc_type"] == "HTTP5xx"))
+            if primary:
+                require(primary.signature == outcome["signature"] and primary.exc_type == outcome["exc_type"])
+            else:
+                failure = FailureInfo(req=record.req, signature=outcome["signature"],
+                                      exc_type=outcome["exc_type"], status_code=status if kind == "http5xx" else 500)
+    request = validate_trigger(record, failure, primary=primary is not None)
+    return Step(record, request, response, failure)
+
+
+def _load(path, interval):
     folder, files = _members(path)
     manifest = _json(files["manifest.json"])
     report = _json(files["capture-report.json"])
@@ -302,7 +364,9 @@ def _load(path):
     require(type(ids) is list and all(re.fullmatch(r"r-[0-9]{1,20}", req) for req in ids)
             and len(ids) == len(set(ids)) and trigger in ids)
     index = ids.index(trigger)
+    require(not interval or len(ids) <= MAX_INTERVAL_REQUESTS, "interval request limit")
     failure = FailureInfo.model_validate(raw_failure, strict=True)
+    require(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", failure.exc_type))
     require(failure.req == trigger and re.fullmatch("[0-9a-f]{12}", failure.signature))
     id_set = set(ids)
     require(type(raw_failure["secondary_failures"]) is list)
@@ -328,7 +392,8 @@ def _load(path):
     require(all(type(v) is bool for v in flags.values()))
     scope = dict(**flags, skipped_pre=ids[:index], skipped_post=ids[index+1:], unsupported_skipped=0,
                  skipped_pre_count=index, skipped_post_count=len(ids)-index-1)
-    events, seen, ords = [], [], Counter()
+    grouped = {req: [] for req in (ids if interval else [trigger])}
+    seen, ords = [], Counter()
     stream = io.BytesIO(raw)
     count = 0
     incomplete = False
@@ -348,15 +413,25 @@ def _load(path):
             incomplete = True
         else:
             require(event.fp == compute_fp(event.kind, event.op, event.args), "invalid event fingerprint")
-        if event.req == trigger:
-            events.append(event)
+        if event.req in grouped:
+            grouped[event.req].append(event)
         elif event.op not in OPERATIONS[event.kind]:
             scope["unsupported_skipped"] += 1
     require(seen == ids, "request ordering mismatch")
-    t = timings[index]
-    record = RequestRecord(req=trigger, started_ns=t["started_ns"], ended_ns=t["ended_ns"], events=events)
+    if interval:
+        scope.update(skipped_pre=[], skipped_post=[], skipped_pre_count=0, skipped_post_count=0)
+    scope["selected"] = list(grouped)
+    steps = []
     try:
-        require(all(flags.values()) and not incomplete and report["essential_redaction"] == []
+        # A recorder started recently may have less history than requested.
+        # Keep the partial coverage flags and still reject any known losses.
+        actual, requested = report["actual_pre_s"], report["requested_pre_s"]
+        require(_number(actual) and _number(requested) and actual >= 0 and requested >= 0)
+        short = actual < requested and flags["repro_inputs_complete"] and not (
+            flags["interval_complete"] or flags["faithful"])
+        if short:
+            scope.update(history_short=True)
+        require((all(flags.values()) or short) and not incomplete and report["essential_redaction"] == []
                 and report["pre_loss"] == {} and report["post_loss"] == {}
                 and report["stop_reason"] == "deadline"
                 and all(report[p]["known_discarded"] == 0 and report[p]["uncertain"] is False
@@ -365,20 +440,55 @@ def _load(path):
                         for key in ("dropped_events", "truncated_events"))
                 and all(_number(report["actual_"+phase+"_s"]) and _number(report["requested_"+phase+"_s"])
                         and report["actual_"+phase+"_s"] + 1e-6 >= report["requested_"+phase+"_s"] >= 0
-                        for phase in ("pre", "post"))
+                        for phase in (("post",) if short else ("pre", "post")))
                 and all(type(report[k]) is int and report[k] == 0 for k in
                         ("dropped_events", "truncated_events", "trimmed_pre", "trimmed_post")),
                 "missing or incomplete interval data", "UNFAITHFUL_CAPTURE")
-        validate_trigger(record, failure)
+        previous = None
+        for t in timings:
+            req = t["req"]
+            if req not in grouped:
+                continue
+            scope["checking"] = req
+            record = RequestRecord(req=req, phase=t["phase"], started_ns=t["started_ns"],
+                                   ended_ns=t["ended_ns"], events=grouped[req])
+            if interval:
+                start, end = t["start_s"], t["completion_s"]
+                require(_number(start) and _number(end) and start <= end, "invalid monotonic timing")
+                require(previous is None or start >= previous, "concurrent execution unsupported",
+                        "OVERLAPPING_REQUESTS")
+                previous = end
+                steps.append(_interval_step(record, t, failure if req == trigger else None))
+            else:
+                steps.append(Step(record, validate_trigger(record, failure), None, failure))
+        scope.pop("checking")
+        if interval:
+            for step in steps:
+                if step.failure and step.record.phase == "post" and step.failure.signature != failure.signature:
+                    require(any(item["req"] == step.record.req
+                                and item["signature"] == step.failure.signature
+                                and item["exc_type"] == step.failure.exc_type
+                                for item in raw_failure["secondary_failures"])
+                            or raw_failure.get("omitted_secondary_details", 0) > 0,
+                            "inconsistent secondary failure metadata")
+            repeats = sum(s.record.phase == "post" and s.failure is not None
+                          and s.failure.signature == failure.signature for s in steps)
+            require(type(raw_failure["repeat_count"]) is int and raw_failure["repeat_count"] == repeats,
+                    "inconsistent repeat metadata")
     except InvalidPackage as exc:
         exc.coverage = scope
         raise
-    return Package(record, failure, scope)
+    repeats = raw_failure.get("repeat_count", 0)
+    require(type(repeats) is int and repeats >= 0)
+    return Package(steps[index if interval else 0].record, failure, scope, steps,
+                   folder, manifest["events_sha256"], manifest.get("created_at", ""), repeats)
 
 
-def load_package(path):
+def load_package(path, *, scope="trigger"):
+    if scope not in ("trigger", "interval"):
+        raise ValueError("scope must be trigger or interval")
     try:
-        return _load(path)
+        return _load(path, scope == "interval")
     except InvalidPackage:
         raise
     except (OSError, EOFError, tarfile.TarError, zlib.error, ValueError, KeyError,

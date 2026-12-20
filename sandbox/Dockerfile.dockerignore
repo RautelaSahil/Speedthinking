@@ -1,0 +1,11 @@
+**
+!core/
+!core/pyproject.toml
+!core/speedthinking/
+!core/speedthinking/**/*.py
+!uv.lock
+!pyproject.toml
+**/__pycache__/
+**/.venv/
+**/*.db
+**/*.tar.gz

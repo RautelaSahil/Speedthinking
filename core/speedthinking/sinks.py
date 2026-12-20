@@ -12,6 +12,7 @@ from typing import Protocol
 
 from speedthinking.events import FailureInfo, RequestRecord
 from .assembler import assemble, SpoolFull
+from .activity import log
 
 
 class LocalSink:
@@ -33,6 +34,7 @@ class LocalSink:
             try:
                 self.version = subprocess.check_output(
                     ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL,
+                    env={k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "ST_"))},
                     text=True, timeout=1).strip()
             except (OSError, subprocess.SubprocessError):
                 self.version = "unknown"
@@ -52,6 +54,7 @@ class LocalSink:
                     publish(tmp.name, folder / (name + ".tar.gz"))
                 except FileExistsError:
                     continue
+                log("archive_saved", req=job.trigger.record.req, incident=name, size=size)
                 return size
             finally:
                 Path(tmp.name).unlink(missing_ok=True)

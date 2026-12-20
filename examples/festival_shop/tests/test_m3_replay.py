@@ -24,11 +24,11 @@ from speedthinking.replay import replay
 from speedthinking.runtime import _state, get_sink, issue_demo_token
 
 
-async def capture(folder, incident):
+async def capture(folder, incident, *, late_coupon=False):
     db = folder / "shop.db"
     seed_database(str(db), coupon_expires_at=1001.0)
     cfg = STConfig(mode="record", pre_window_s=0.02, post_window_s=0.02,
-                   spool_dir=str(folder), app_version="unknown")
+                   spool_dir=str(folder), app_version="unknown", demo_generated_order_ids=late_coupon)
     mock = httpx.ASGITransport(app=delivery)
     configure(config=cfg, db_path=str(db), cache=TTLCache(), http_transport=mock,
               jwt_secret="test-only-secret-for-recording-12345")
@@ -56,6 +56,13 @@ async def capture(folder, incident):
                 break
             await asyncio.sleep(0.02)
         assert get_sink().stats["published"] == 1, get_sink().stats
+        if late_coupon:
+            import sqlite3
+            with ExitStack() as stack:
+                conn = sqlite3.connect(db)
+                stack.callback(conn.close)
+                assert conn.execute("select stock from products").fetchone() == (5,)
+                assert conn.execute("select count(*) from orders").fetchone() == (0,)
         archive, = folder.glob("ST-*.tar.gz")
         return archive
     finally:
@@ -64,7 +71,7 @@ async def capture(folder, incident):
         db.unlink()
 
 
-async def measured_run(path):
+async def measured_run(path, scope="trigger"):
     # Track accidental real calls even if the handler catches their exceptions.
     touches = []
 
@@ -85,7 +92,7 @@ async def measured_run(path):
                     guards.enter_context(patch.object(obj, method, forbidden))
         guards.enter_context(patch("httpx.AsyncHTTPTransport.handle_async_request", forbidden))
         start = perf_counter()
-        result = await replay(path, app=app)
+        result = await replay(path, app=app, scope=scope)
         elapsed = round(1000*(perf_counter()-start), 3)
     assert not touches
     return result.model_dump(), elapsed

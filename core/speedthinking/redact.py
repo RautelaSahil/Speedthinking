@@ -265,6 +265,14 @@ def normalize_sql(sql: str) -> str:
 def _sql_value(table: str, field: str, value: Any, op: str) -> Any:
     path = f"db.{op}.{table}.{field}"
     rule = DB_COLUMNS[table].get(field, "keep")
+    if path == "db.execute.orders.id" and _config().demo_generated_order_ids:
+        session = get_session()
+        if (session and session.route == ("POST", "/orders/checkout")
+                and isinstance(value, str) and re.fullmatch("ord-[0-9a-f]{8}", value)
+                and any(e.kind == "rand" and e.op == "hex" and e.args == {"nbytes": 4}
+                        and not e.incomplete and e.result == {"value": value[4:]}
+                        for e in session.events)):
+            return value
     if rule in ("pseudo_id", "pseudo_email"):
         return identity(value, path, email=rule == "pseudo_email")
     if rule == "mask_shape" and type(value) is str:
